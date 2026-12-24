@@ -790,6 +790,8 @@ fn multithreaded_trim_remake_and_commit_retry_stress() {
 
 #[cfg(test)]
 mod hw_d3d12_tests {
+    mod soak;
+
     use super::*;
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D12::*;
