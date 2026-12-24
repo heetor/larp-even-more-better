@@ -391,7 +391,8 @@ enum Command {
         #[arg(long)]
         execute: bool,
         /// The console model the title sees (device type, memory). Without
-        /// it, the one chosen in the settings menu, else Series X.
+        /// it, use the saved choice, then Series S through 8 GiB of
+        /// dedicated VRAM or Series X on larger or unknown adapters.
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and

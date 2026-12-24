@@ -271,11 +271,9 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    // The command line's console, else the one chosen in the settings menu
-    // (kept beside the settings file), else Series X.
     let chosen = larp_hle::settings::chosen_console(&larp_hle::runtime::title().settings_file());
     larp_hle::settings::console_from_command_line(console.is_some());
-    let console = console.unwrap_or(if chosen == Some(true) { Console::SeriesS } else { Console::SeriesX });
+    let console = select_console(console, chosen, || larp_gpu::sysprobe::adapter_info().map(|(_, bytes)| bytes));
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
@@ -658,6 +656,31 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
         }
     }
     cfg.cache_subdir("pipelines")
+}
+
+/// Match the launcher's nominal 8 GiB tier, including its 512 MiB tolerance.
+/// Probe DXGI only on first use, without creating the D3D12 host before settings.
+fn select_console(cli: Option<Console>, saved_s: Option<bool>, probe: impl FnOnce() -> Option<u64>) -> Console {
+    cli.unwrap_or_else(|| {
+        let series_s = saved_s.unwrap_or_else(|| probe().is_some_and(|bytes| (1..=8704 << 20).contains(&bytes)));
+        if series_s { Console::SeriesS } else { Console::SeriesX }
+    })
+}
+
+#[test]
+fn console_defaults_to_series_s_only_for_known_small_adapters() {
+    let pick = |bytes| select_console(None, None, || bytes);
+    for mib in [6144, 7790, 8192, 8704] {
+        assert!(pick(Some(mib << 20)) == Console::SeriesS);
+    }
+    for bytes in [None, Some(0), Some((8704 << 20) + 1), Some(12 << 30)] {
+        assert!(pick(bytes) == Console::SeriesX);
+    }
+    let no_probe = || panic!("an explicit console must skip adapter detection");
+    assert!(select_console(None, Some(false), no_probe) == Console::SeriesX);
+    assert!(select_console(None, Some(true), no_probe) == Console::SeriesS);
+    assert!(select_console(Some(Console::SeriesX), Some(true), no_probe) == Console::SeriesX);
+    assert!(select_console(Some(Console::SeriesS), Some(false), no_probe) == Console::SeriesS);
 }
 
 fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
