@@ -1388,13 +1388,13 @@ mod gpu {
 
     /// [`run`] on the hardware adapter and WARP (those there are), checking
     /// each result with `check(backend, case, result)`.
-    fn run_cases(shader: &HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
-        run_cases_with(shader, cases, None, check);
+    fn run_cases(build: impl Fn() -> HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
+        run_cases_with(build, cases, None, check);
     }
 
     /// [`run_cases`] with a typed view in the heap ([`Typed`]).
     fn run_cases_with(
-        shader: &HostShader,
+        build: impl Fn() -> HostShader,
         cases: &[[u32; 4]],
         typed: Option<Typed>,
         mut check: impl FnMut(&str, [u32; 4], u32),
@@ -1411,7 +1411,23 @@ mod gpu {
                     continue;
                 }
             };
-            let got = run(&host, shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
+            // Each adapter may support a different narrowing path. Mirror
+            // the live device probe without changing other tests' globals.
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            // SAFETY: the structure and byte count match D3D12_OPTIONS4.
+            let native = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            }.is_ok() && options.Native16BitShaderOpsSupported.as_bool();
+            let shader = if native {
+                build()
+            } else {
+                super::super::with_mesh_f16_intrinsic_sram(false, &build)
+            };
+            let got = run(&host, &shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
             }
@@ -1447,8 +1463,7 @@ mod gpu {
             (8, 0x8000, -1.0),
         ];
         for &(format, stored, want) in cases {
-            let shader = tbuffer_load_of_v1(0, format);
-            run_cases(&shader, &[[stored, 0, 0, 0]], |backend, _, got| {
+            run_cases(|| tbuffer_load_of_v1(0, format), &[[stored, 0, 0, 0]], |backend, _, got| {
                 assert_eq!(got, want.to_bits(), "{backend}: format {format} of {stored:#x} = {got:#010x}, want {want}");
             });
         }
@@ -1472,7 +1487,7 @@ mod gpu {
                     body.extend(buffer_store_dword(2, 8, 4));
                     body.extend(mtbuf(7 + channels, 1, 8, format));
                     body.push(vop1(0x001, 0, vgpr(reg as u8 + 1)));
-                    run_cases(&build_valu_cs(&body), &[data], |backend, _, got| {
+                    run_cases(|| build_valu_cs(&body), &[data], |backend, _, got| {
                         assert_eq!(got, want, "{backend}, format {format}, {channels} channels, VGPR {reg}");
                     });
                 }
@@ -1489,9 +1504,8 @@ mod gpu {
         // (format, bits, signed): 8_UNORM, 16_UNORM, 8_SNORM, 16_SNORM,
         // 2_10_10_10_UNORM and _SNORM.
         for (format, bits, signed) in [(1u8, 8u32, false), (7, 16, false), (2, 8, true), (8, 16, true), (50, 10, false), (51, 10, true)] {
-            let shader = tbuffer_load_of_v1(0, format);
             let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
-            run_cases(&shader, &cases, |backend, [a, ..], got| {
+            run_cases(|| tbuffer_load_of_v1(0, format), &cases, |backend, [a, ..], got| {
                 // The magnitude's nearest quotient, its sign; the ends 1.0
                 // and -1.0 (and the lowest code -1.0 too).
                 let (m, d, negative) = if signed {
@@ -1522,9 +1536,8 @@ mod gpu {
             // v_mul_legacy_f32 v0, literal, v0; v_cvt_u32_f32 v0, v0.
             body.extend([0x07 << 25 | 0xFF, scale]);
             body.push(vop1(0x07, 0, vgpr(0)));
-            let shader = build_valu_cs(&body);
             let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
-            run_cases(&shader, &cases, |backend, [a, ..], got| {
+            run_cases(|| build_valu_cs(&body), &cases, |backend, [a, ..], got| {
                 assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
             });
         }
@@ -1573,7 +1586,7 @@ mod gpu {
                 ] {
                     let typed = Typed { slot, format, stride, read };
                     let case = [data[0], data[1], 0, 32 * slot];
-                    run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
+                    run_cases_with(|| program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
                         if got != want {
                             wrong.push(format!(
