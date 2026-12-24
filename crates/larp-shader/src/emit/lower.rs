@@ -30,6 +30,14 @@ mod exchanges;
 mod rr_raw;
 use super::meshexact::MeshExact;
 
+/// Split the normalized-format reciprocal at eight significant bits.
+pub(super) fn norm_factors(w: u32) -> (f32, f32) {
+    debug_assert!((1..=16).contains(&w));
+    let inv = 1.0 / f64::from((1u32 << w) - 1);
+    let hi = f64::from_bits(inv.to_bits() & !((1u64 << (52 - 7)) - 1));
+    (hi as f32, (inv - hi) as f32)
+}
+
 fn water_ray_accepted(s: &mut Shader, c: usize, id: V) -> V {
     let mask = s.m.i32(super::by_hash::WATER_REJECT_BIT);
     let rejected = s.m.bin(c, Bin::And, id, mask);
@@ -14238,43 +14246,19 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below.
-    ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
-    /// which take [`Self::exact_norm`]. The host's conversion of a larger
-    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a <= d` and `w <= 16`: `a * HI + a * LO` with `HI` = top 8 bits of
-    /// `1/d` and `LO` = `(1/d - HI)` rounded (`R15 2cef333`: 4 float ops vs 20
-    /// integer ops, bit-exact for every code of widths 2..=16).
+    /// Nearest float to a / (2^w - 1) for normalized buffer codes. With
+    /// eight significant bits in hi, a * hi is exact for a <= 65535. Keep
+    /// the residual separate until the add. Reassociation can otherwise
+    /// change a material index when a title truncates the scaled result.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        let d = f64::from((1u32 << w) - 1);
-        let inv = 1.0 / d;
-        let e = inv.log2().floor() as i32;
-        let unit = 2f64.powi(e - 7);
-        let hi = ((inv / unit).floor() * unit) as f32;
-        let lo = (inv - f64::from(hi)) as f32;
+        let (hi, lo) = norm_factors(w);
         let c = self.cur;
         let f32t = self.s.t.f32;
         let f = self.s.m.cast(c, Cast::UiToFp, a, f32t);
         let (hv, lv) = (self.s.m.f32(hi.to_bits()), self.s.m.f32(lo.to_bits()));
-        let p = self.s.m.bin(c, Bin::Mul, f, hv);
-        let q = self.s.m.bin(c, Bin::Mul, f, lv);
-        let r = self.s.m.bin(c, Bin::Add, p, q);
+        let p = self.s.m.bin_fmf(c, Bin::Mul, f, hv, fmf::PRECISE);
+        let q = self.s.m.bin_fmf(c, Bin::Mul, f, lv, fmf::PRECISE);
+        let r = self.s.m.bin_fmf(c, Bin::Add, p, q, fmf::PRECISE);
         self.as_int(r)
     }
 

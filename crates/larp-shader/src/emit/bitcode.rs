@@ -185,6 +185,9 @@ pub(crate) mod fmf {
     pub const SAFE: u8 = NO_SIGNED_ZEROS | ARCP;
     /// Full LLVM 3.7 `fast` (`0x1f`).
     pub const FAST: u8 = UNSAFE_ALGEBRA | NO_NANS | NO_INFS | NO_SIGNED_ZEROS | ARCP;
+    /// Internal only. Keep the rounding of this operation even in full fast
+    /// mode. Carry it in the CSE key and strip it before writing LLVM flags.
+    pub const PRECISE: u8 = 1 << 7;
 }
 
 /// LLVM 3.7 `OverflowingBinaryOperatorOptionalFlags` for integer `Op::Bin` (`FUNC_CODE_INST_BINOP`).
@@ -348,6 +351,7 @@ impl Module {
                     continue;
                 }
                 strict[i as usize] = match &inst.op {
+                    Op::Bin(_, _, _, fmf::PRECISE) => true,
                     Op::Bin(Bin::SDiv, _, _, _) => true,
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b, _) => {
                         self.may_be_non_finite_fast(*a, 2, None)
@@ -2011,7 +2015,9 @@ impl Module {
                         // local non-finite producers, and `fsub ±0.0, x` sign-bit negations
                         // strictly IEEE-exact.
                         let is_fneg = *op == Bin::Sub && self.float_k(*a) == Some(0.0);
-                        let out_fmf = if self.fast_fp_flags != 0
+                        let out_fmf = if *fmf == fmf::PRECISE {
+                            0
+                        } else if self.fast_fp_flags != 0
                             && !strict_fp[i as usize]
                             && !is_fneg
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
@@ -2416,6 +2422,35 @@ mod tests {
     fn is_strict(strict: &[bool], value: V) -> bool {
         let V::Inst(i) = value else { unreachable!() };
         strict[i as usize]
+    }
+
+    #[test]
+    fn precise_products_and_sum_stay_local_and_emit_no_flags() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let float = m.float();
+        let ptr = m.global("in", float, 3);
+        let input = m.load(b, ptr);
+        let hi = m.f32(0.5f32.to_bits());
+        let lo = m.f32(0.0001f32.to_bits());
+        let p = m.bin_fmf(b, Bin::Mul, input, hi, fmf::PRECISE);
+        let q = m.bin_fmf(b, Bin::Mul, input, lo, fmf::PRECISE);
+        let sum = m.bin_fmf(b, Bin::Add, p, q, fmf::PRECISE);
+        m.terminate(b, Term::Ret);
+        m.set_fast_fp_flags(fmf::FAST);
+        let strict = m.strict_fp_insts();
+        assert!([p, q, sum].into_iter().all(|v| is_strict(&strict, v)));
+        let precise = m.write();
+        m.set_fast_fp_flags(0);
+        for inst in &mut m.insts {
+            if let Op::Bin(_, _, _, flags) = &mut inst.op {
+                *flags = 0;
+            }
+        }
+        assert_eq!(precise, m.write());
+        m.set_fast_fp_flags(fmf::FAST);
+        assert!(!is_strict(&m.strict_fp_insts(), sum));
+        assert_ne!(precise, m.write());
     }
 
     #[test]
