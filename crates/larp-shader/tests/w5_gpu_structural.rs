@@ -14,6 +14,9 @@ fn blake3_hex(bytes: &[u8]) -> String {
 }
 
 fn find_tool(name: &str) -> Option<PathBuf> {
+    // is_file() does not use Windows' executable extension search.
+    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let name = executable.as_str();
     if let Some(tools) = std::env::var_os("LARP_TOOLS") {
         let base = PathBuf::from(tools);
         for sub in [
