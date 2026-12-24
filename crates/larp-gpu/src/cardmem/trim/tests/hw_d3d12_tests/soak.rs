@@ -10,7 +10,8 @@ struct ColdTextures(Vec<Option<ID3D12Resource>>);
 
 const SIDE: u32 = 1024;
 const BYTES: u64 = 4 * MIB;
-const COUNT: usize = 32;
+// More than one critical batch, including an incomplete final batch.
+const COUNT: usize = 80;
 
 impl Sources for ColdTextures {
     fn now(&self) -> u64 {
@@ -87,14 +88,14 @@ fn d3d12_streaming_soak() {
     loop {
         let before = sample();
         assert!(
-            before.Budget.saturating_sub(before.CurrentUsage) >= 512 * MIB,
+            before.Budget.saturating_sub(before.CurrentUsage) >= COUNT as u64 * BYTES + 512 * MIB,
             "insufficient DXGI headroom"
         );
         let mut textures = ColdTextures(Vec::with_capacity(COUNT));
         for i in 0..COUNT {
             let (tex, footprint, total) = make_default_texture_2d(&device, SIDE);
             assert_eq!(total, BYTES);
-            if i == COUNT - 1 {
+            if i == cycles as usize % COUNT {
                 let pattern: Vec<_> = (0..total).map(|n| (n ^ cycles ^ (n >> 12)) as u8).collect();
                 let result =
                     upload_and_readback_2d(&device, &mut exec, &tex, &footprint, total, &pattern);
@@ -112,9 +113,14 @@ fn d3d12_streaming_soak() {
             kept: 0,
             budget: 7680 * MIB,
         };
-        let tick = step(&mut state, Some(load), &mut textures, true, 0);
-        assert_eq!(tick.tier, Some(Tier::Critical));
-        assert_eq!(tick.total_objects(), COUNT as u64);
+        let mut left = COUNT;
+        while left != 0 {
+            let tick = step(&mut state, Some(load), &mut textures, true, 0);
+            assert_eq!(tick.tier, Some(Tier::Critical));
+            let batch = left.min(Tier::Critical.pass().most);
+            assert_eq!(tick.total_objects(), batch as u64);
+            left -= batch;
+        }
         assert!(textures.0.iter().all(Option::is_none));
         unsafe { device.GetDeviceRemovedReason() }.unwrap();
         cycles += 1;
@@ -136,7 +142,7 @@ fn d3d12_streaming_soak() {
         std::thread::sleep(Duration::from_secs(1));
     }
     assert!(
-        peak >= baseline.CurrentUsage + 64 * MIB,
+        peak >= baseline.CurrentUsage + COUNT as u64 * BYTES / 2,
         "local VRAM increase was not observable"
     );
     for _ in 0..40 {
