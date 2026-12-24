@@ -1015,7 +1015,11 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
         crate::texheap::bytes().map(|[heaps, _]| heaps),
         crate::ownedslab::reserved(),
         bytes,
-    );
+    ) && l.figures.is_none_or(|f| {
+        // The texture heap delta above overlaps ledger growth. Check both
+        // ceilings independently rather than subtracting those bytes twice.
+        !f.tight_budget() || bytes <= LEDGER.room_below(f, f.target(), l.placed.saturating_add(slabs_since(&l)))
+    });
     drop(l);
     ask_deferred_trims(refreshed);
     res
@@ -1084,8 +1088,9 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         None => true,
         Some(f) => {
             let tight = non_local_counts() && f.non_local_tight();
-            let headroom = placement_cap(f.budget, fg_active(), upscaler_room_asked(), tight).saturating_sub(f.used);
-            if bytes > headroom.saturating_sub(l.placed).saturating_sub(slabs_since(&l)) {
+            let cap = placement_cap(f.budget, fg_active(), upscaler_room_asked(), tight);
+            let outside = l.placed.saturating_add(slabs_since(&l));
+            if bytes > LEDGER.room_below(f, cap, outside) {
                 false
             } else {
                 l.placed += bytes;
@@ -1183,13 +1188,32 @@ impl Ledger {
         self.c.store(c, std::sync::atomic::Ordering::Release);
     }
 
+    /// Shadows and owned slabs have their own accounting. On a tight card,
+    /// also charge heap reservations made since the same DXGI sample. Only
+    /// charge positive growth: releases may still be waiting for a fence.
+    fn room_below(&self, f: Figures, cap: u64, outside: u64) -> u64 {
+        let mut room = cap.saturating_sub(f.used);
+        if f.tight_budget() {
+            let target_room = self.e.load(std::sync::atomic::Ordering::Acquire)
+                .saturating_sub(self.aq.load(std::sync::atomic::Ordering::Acquire));
+            room = room.min(target_room.saturating_sub(f.target().saturating_sub(cap)));
+        }
+        room.saturating_sub(outside)
+    }
+
+    #[cfg(test)]
     fn admit(&self, n: u64, need: Need, mode: LedgerMode) -> Option<Admitted> {
+        self.admit_with_outside(n, need, mode, 0)
+    }
+
+    fn admit_with_outside(&self, n: u64, need: Need, mode: LedgerMode, outside: u64) -> Option<Admitted> {
         let e = self.e.load(std::sync::atomic::Ordering::Acquire);
         let c = self.c.load(std::sync::atomic::Ordering::Acquire);
         let mut admitted = None;
         let _ = self.aq.fetch_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |aq| {
             let next = aq.saturating_add(n);
-            let past = Admitted { past_target: next > e, past_budget: next > c };
+            let projected = next.saturating_add(outside);
+            let past = Admitted { past_target: projected > e, past_budget: projected > c };
             let admit = !past.past_target || mode != LedgerMode::Enforce || need == Need::Emergency;
             admitted = admit.then_some(past);
             admit.then_some(next)
@@ -1267,9 +1291,16 @@ pub(crate) fn reserve(n: u64, need: Need) -> Option<Reservation> {
         return Some(Reservation { n, past: !may_grow(n), tracked: false, settled: false });
     }
     let (l, refreshed) = look();
+    // Serialize with may_place and refresh. No driver call or trim under LOOK.
+    let outside = if l.figures.is_some_and(|f| f.tight_budget()) {
+        l.placed.saturating_add(slabs_since(&l))
+    } else {
+        0
+    };
+    let admitted = LEDGER.admit_with_outside(n, need, mode, outside);
     drop(l);
     ask_deferred_trims(refreshed);
-    let Some(admitted) = LEDGER.admit(n, need, mode) else {
+    let Some(admitted) = admitted else {
         add(LEDGER_DENIED, 1);
         trim::wake();
         return None;
@@ -2235,6 +2266,37 @@ mod ledger_tests {
         let ledger = Ledger::new();
         ledger.observe(Some((target, budget, 0)));
         ledger
+    }
+
+    #[test]
+    fn tight_bursts_share_one_dxgi_sample_in_both_allocation_orders() {
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB, non_local: [0, 0] };
+        let cap = placement_cap(f.budget, false, None, false);
+        let ledger = Ledger::new();
+        ledger.observe(Some((f.target(), f.budget, f.used)));
+        let room = cap - f.used;
+        assert_eq!(ledger.room_below(f, cap, 0), room);
+        ledger.admit(128 * MB, Need::Required, LedgerMode::Enforce).unwrap();
+        assert_eq!(ledger.room_below(f, cap, 32 * MB), room - 160 * MB);
+        ledger.settle(128 * MB, 64 * MB);
+        assert_eq!(ledger.room_below(f, cap, 32 * MB), room - 96 * MB);
+
+        let outside = 256 * MB;
+        let left = f.target() - f.used - 64 * MB - outside;
+        let reserve = |n, need| ledger.admit_with_outside(n, need, LedgerMode::Enforce, outside);
+        assert!(reserve(left + 1, Need::Required).is_none());
+        assert!(!reserve(left, Need::Required).unwrap().past_target);
+        assert_eq!(ledger.room_below(f, cap, outside), 0);
+        assert!(reserve(1, Need::Emergency).unwrap().past_target);
+        assert_eq!(ledger.figures()[1], 64 * MB + left + 1, "external bytes never enter the ledger");
+        ledger.refund(left + 1);
+        ledger.observe(Some((f.target(), f.budget, f.used + 64 * MB)));
+        let next = Figures { used: f.used + 64 * MB, ..f };
+        assert_eq!(ledger.room_below(next, cap, 0), room - 64 * MB);
+        ledger.credit(64 * MB);
+        assert_eq!(ledger.room_below(next, cap, 0), room - 64 * MB, "wait for DXGI before spending a credit");
+        let large = Figures { budget: 16 * GIB, ..f };
+        assert_eq!(ledger.room_below(large, cap, 0), room);
     }
 
     #[test]
