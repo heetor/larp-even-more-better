@@ -96,6 +96,39 @@ impl Sources for FakeSources {
 // =========================================================================
 
 #[test]
+fn partial_selection_matches_stable_eviction_order_and_caps() {
+    let now = moment(100_000, 100_000);
+    for n in [0, 1, 4, 8, 16, 31, 32, 33, 64, 65, 8192] {
+        // Equal ages and sizes deliberately straddle the partition boundary.
+        let offered: Vec<_> = (0..n).map(|i| Candidate {
+            key: [i, 0],
+            kind: Kind::ALL[i as usize % 3],
+            used: moment(i * 37 % 11, 0),
+            bytes: (1 + i * 13 % 5) * MIB,
+            held: i % 17 == 1,
+            back: i % 11 == 3,
+        }).collect();
+        let mut cold: Vec<_> = offered.iter().copied().filter(|c| !c.held).collect();
+        cold.sort_by_key(|c| (c.used, std::cmp::Reverse(c.bytes)));
+        for tier in [Tier::Calm, Tier::Steady, Tier::Warm, Tier::Critical, Tier::Over] {
+            let pass = tier.pass();
+            for goal in [0, 1, 7 * MIB, 18 * MIB, u64::MAX] {
+                let mut expected = Vec::new();
+                let mut bytes = 0;
+                for &c in cold.iter().take(pass.most) {
+                    if bytes >= goal.min(pass.most_bytes) {
+                        break;
+                    }
+                    expected.push(c);
+                    bytes += c.bytes;
+                }
+                assert_eq!(rules::choose(&offered, now, tier, 4, goal), expected, "{tier:?} {n} {goal}");
+            }
+        }
+    }
+}
+
+#[test]
 fn calm_below_target_has_zero_goal_and_zero_eviction_work() {
     // RTX 5090 steady-state: 10 GiB used of 29 GiB OS budget (~34%), plus 16 GB card at 60%.
     for (budget, used) in [

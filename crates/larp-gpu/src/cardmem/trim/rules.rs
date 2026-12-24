@@ -275,22 +275,32 @@ pub(crate) fn choose(
         (PROTECT_MS, PROTECT_FRAMES)
     };
     let kept_floor_ms = if over { OVER_KEPT_FLOOR_MS } else { KEPT_FLOOR_MS };
-    let mut eligible: Vec<Candidate> = offered
+    // At most 64 objects can be retired per pass. Partition indices rather
+    // than sorting and copying the entire set of cold resources. The index
+    // breaks ties in the original offer order, as the stable sort did.
+    let mut eligible: Vec<usize> = offered
         .iter()
-        .copied()
-        .filter(|c| {
+        .enumerate()
+        .filter(|(_, c)| {
             !c.held
                 && idle(now, c.used, ms, frames)
                 && (!c.back || idle(now, c.used, protect_ms, protect_frames))
                 && (c.kind != Kind::Mips || idle(now, c.used, kept_floor_ms, 0))
         })
+        .map(|(i, _)| i)
         .collect();
-    eligible.sort_by(|a, b| a.used.cmp(&b.used).then(b.bytes.cmp(&a.bytes)));
-    let (mut chosen, mut bytes) = (Vec::new(), 0u64);
-    for c in eligible {
-        if bytes >= goal || bytes >= pass.most_bytes || chosen.len() >= pass.most {
+    let key = |&i: &usize| (offered[i].used, std::cmp::Reverse(offered[i].bytes), i);
+    if eligible.len() > pass.most {
+        eligible.select_nth_unstable_by_key(pass.most, key);
+        eligible.truncate(pass.most);
+    }
+    eligible.sort_unstable_by_key(key);
+    let (mut chosen, mut bytes) = (Vec::with_capacity(eligible.len()), 0u64);
+    for i in eligible {
+        if bytes >= goal || bytes >= pass.most_bytes {
             break;
         }
+        let c = offered[i];
         bytes = bytes.saturating_add(c.bytes);
         chosen.push(c);
     }
