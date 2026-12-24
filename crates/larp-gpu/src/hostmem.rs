@@ -173,6 +173,22 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+// Lifetime high water marks for individual allocations, independent of the live
+// accounting. A placed resource and its backing heap must never be summed.
+const PARENT: usize = N;
+const TEXTURE_HEAP: usize = N + 1;
+static LARGEST: [AtomicU64; N + 2] = [const { AtomicU64::new(0) }; N + 2];
+
+fn note_peak(peak: &AtomicU64, bytes: u64) {
+    if bytes > peak.load(Ordering::Relaxed) {
+        peak.fetch_max(bytes, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn texture_allocation(bytes: u64, backing: bool) {
+    note_peak(&LARGEST[if backing { TEXTURE_HEAP } else { Pool::Streamed as usize }], bytes);
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -214,6 +230,9 @@ pub(crate) fn try_heap(pool: Pool, heap: &ID3D12Heap) -> bool {
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
+    if place == Place::Card {
+        note_peak(&LARGEST[PARENT], bytes);
+    }
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
@@ -225,6 +244,9 @@ pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
 pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
+    if place == Place::Card {
+        note_peak(&LARGEST[pool as usize], bytes);
+    }
     add(pool, place, bytes);
     IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -253,6 +275,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) -> bool {
             tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }
         return false;
+    }
+    if place == Place::Card {
+        note_peak(&LARGEST[pool as usize], bytes);
     }
     true
 }
@@ -407,6 +432,7 @@ impl Physical {
 #[derive(Default)]
 struct MinuteSummary {
     elapsed_ms: u64,
+    largest: [u64; N + 2],
     dxgi: [Option<[u64; 4]>; 2],
     uma: bool,
     physical: Physical,
@@ -442,7 +468,8 @@ impl MinuteSummary {
         let mut used = read_pools(&BYTES);
         used[Pool::Streamed as usize][Place::Card as usize] += texheap.taken;
         let untagged = UNTAGGED.load(Ordering::Relaxed);
-        Self { elapsed_ms, dxgi, uma, physical, used, aliases, texheap, mips, pieces, heaps, rt, placed_textures, pager, untagged }
+        let largest = LARGEST.each_ref().map(|peak| peak.load(Ordering::Relaxed));
+        Self { elapsed_ms, largest, dxgi, uma, physical, used, aliases, texheap, mips, pieces, heaps, rt, placed_textures, pager, untagged }
     }
 }
 
@@ -463,6 +490,21 @@ const TELEMETRY_POOLS: [&str; N] = [
 impl fmt::Display for MinuteSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "elapsed_ms={} uma={}", self.elapsed_ms, self.uma)?;
+        let mut order: [usize; N + 2] = std::array::from_fn(|i| i);
+        order.sort_by_key(|&i| std::cmp::Reverse(self.largest[i]));
+        write!(f, " largest_card_allocations_mib=")?;
+        if self.largest[order[0]] == 0 {
+            f.write_str("none")?;
+        }
+        for (rank, i) in order.into_iter().take(5).take_while(|&i| self.largest[i] > 0).enumerate() {
+            let name = match i {
+                PARENT => "parent_heap",
+                TEXTURE_HEAP => "texture_heap",
+                _ => TELEMETRY_POOLS[i],
+            };
+            let sep = if rank == 0 { "" } else { "," };
+            write!(f, "{sep}{name}:{:.3}", mib(self.largest[i]))?;
+        }
         let accounted = self.physical.segments(self.uma);
         for (i, segment) in ["local", "nonlocal"].into_iter().enumerate() {
             let residual = if i == 0 { "driver_sdk_residual" } else { "nonlocal_residual" };
@@ -706,6 +748,26 @@ mod telemetry_tests {
         for value in ["1", "on", "true", "yes"] {
             assert!(telemetry_flag(Some(OsStr::new(value))), "{value}");
         }
+    }
+
+    #[test]
+    fn allocation_peaks_are_ranked_bounded_and_never_added_to_live_bytes() {
+        let peak = AtomicU64::new(0);
+        for size in [4, 128, 16] {
+            note_peak(&peak, size * MIB);
+        }
+        let mut sample = MinuteSummary::default();
+        assert!(sample.to_string().contains("largest_card_allocations_mib=none "));
+        sample.largest[PARENT] = peak.load(Ordering::Relaxed);
+        sample.largest[TEXTURE_HEAP] = 256 * MIB;
+        sample.largest[Pool::Textures as usize] = 128 * MIB;
+        sample.largest[Pool::Streamed as usize] = MIB / 2;
+        sample.largest[Pool::Bind as usize] = 32 * MIB;
+        sample.largest[Pool::Copies as usize] = MIB;
+        assert!(sample.to_string().contains(
+            "largest_card_allocations_mib=texture_heap:256.000,textures:128.000,parent_heap:128.000,bind:32.000,copies:1.000 "
+        ));
+        assert_eq!(sample.physical.segments(false), [0, 0]);
     }
 
     #[test]

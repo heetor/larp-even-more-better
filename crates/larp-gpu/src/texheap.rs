@@ -302,6 +302,7 @@ extern "C" fn growth_reserve(ctx: *mut c_void, bytes: u64) -> i32 {
 }
 
 extern "C" fn growth_settle(ctx: *mut c_void, grown: u64) {
+    crate::hostmem::texture_allocation(grown, true);
     let growth = unsafe { &mut *ctx.cast::<Growth>() };
     if let Some(held) = growth.held.take() {
         held.commit(grown);
@@ -959,6 +960,7 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
+    crate::hostmem::texture_allocation(bytes, false);
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
