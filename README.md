@@ -1,4 +1,4 @@
-# larp-more-better v0.8.1
+# larp-even-more-better v0.8.1
 
 General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.
 
@@ -8,7 +8,7 @@ General-purpose Windows x64 compatibility and translation runtime for Xbox Serie
 
 ## First install
 
-Extract `LarpMoreBetter-0.8.1.zip` into a fresh folder and open `larp-launcher.exe`. Select your title directory (containing `MicrosoftGame.config` or the title executable), choose a hardware preset and click **Play**. Press **F10** in-game to open settings. The launcher and the F10 menu share `lmb.toml`.
+Extract `LarpEvenMoreBetter-0.8.1.zip` into a fresh folder and open `larp-launcher.exe`. Select your title directory (containing `MicrosoftGame.config` or the title executable), choose a hardware preset and click **Play**. Press **F10** in-game to open settings. The launcher and the F10 menu share `lmb.toml`.
 
 The single ZIP includes the launcher at the top level, both engine builds in `bin/` and a quick-start guide in `README.txt`. The launcher selects `bin/larp-znver5.exe` on AMD Zen 5 and `bin/larp.exe` on other supported x86-64-v3 CPUs.
 
