@@ -290,10 +290,12 @@ pub(crate) fn choose(
         .map(|(i, _)| i)
         .collect();
     let key = |&i: &usize| (offered[i].used, std::cmp::Reverse(offered[i].bytes), i);
-    if eligible.len() > pass.most {
+    // Already ordered and equal-age batches need no partition. The sorted
+    // check stops at the first inversion on mixed streams.
+    if eligible.len() > pass.most && !eligible.is_sorted_by_key(key) {
         eligible.select_nth_unstable_by_key(pass.most, key);
-        eligible.truncate(pass.most);
     }
+    eligible.truncate(pass.most);
     eligible.sort_unstable_by_key(key);
     let (mut chosen, mut bytes) = (Vec::with_capacity(eligible.len()), 0u64);
     for i in eligible {

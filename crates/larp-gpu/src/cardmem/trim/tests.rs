@@ -123,6 +123,7 @@ fn partial_selection_matches_stable_eviction_order_and_caps() {
                     bytes += c.bytes;
                 }
                 assert_eq!(rules::choose(&offered, now, tier, 4, goal), expected, "{tier:?} {n} {goal}");
+                assert_eq!(rules::choose(&cold, now, tier, 4, goal), expected, "ordered {tier:?} {n} {goal}");
             }
         }
     }
