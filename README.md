@@ -1,4 +1,4 @@
-# larp-even-more-better v0.8.1
+# larp-even-more-better v0.0.1
 
 General-purpose Windows x64 compatibility and translation runtime for Xbox Series (GDK) titles.
 
