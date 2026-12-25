@@ -3267,6 +3267,16 @@ unsafe impl Sync for CachedRoot {}
 
 static ROOT_CACHE: RwLock<Option<HashMap<RootKey, CachedRoot>>> = RwLock::new(None);
 
+// Bound only the secondary layout index. A miss serializes the layout and
+// reaches the same canonical signature, preserving driver creation order.
+const MAX_ROOT_LAYOUTS: usize = 4096;
+
+fn remember_layout<T>(layouts: &mut HashMap<RootKey, T>, key: RootKey, make: impl FnOnce() -> T) {
+    if layouts.len() < MAX_ROOT_LAYOUTS {
+        layouts.entry(key).or_insert_with(make);
+    }
+}
+
 fn root_key(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -3380,19 +3390,54 @@ fn root_signature(
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         // The run's one object for it, made in the same order in every run
         // (`super::roots`: the driver's shader cache has a pipeline by them).
-        (super::roots::get(device, bytes)?, Arc::<[u8]>::from(bytes))
+        super::roots::get(device, bytes)?
     };
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    let entry = cache
-        .get_or_insert_with(HashMap::new)
-        .entry(key)
-        .or_insert_with(|| CachedRoot(root, bytes));
-    Ok((entry.0.clone(), entry.1.clone()))
+    remember_layout(cache.get_or_insert_with(HashMap::new), key, || CachedRoot(root.clone(), bytes.clone()));
+    Ok((root, bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn serialized_root_storage_is_shared_across_layout_and_driver_caches() {
+        crate::cardmem::isolated_gpu_test(
+            concat!(module_path!(), "::serialized_root_storage_is_shared_across_layout_and_driver_caches"),
+            None,
+            || {
+                use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+                let mut device: Option<ID3D12Device> = None;
+                // SAFETY: the default adapter and a writable typed output.
+                unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.unwrap();
+                let device = device.unwrap();
+                let (root, bytes) = root_signature(&device, &[], &[], D3D12_ROOT_SIGNATURE_FLAG_NONE).unwrap();
+                let (listed, stored) = super::super::roots::get(&device, &bytes).unwrap();
+                assert_eq!(root.as_raw(), listed.as_raw());
+                assert!(Arc::ptr_eq(&bytes, &stored));
+                ROOT_CACHE.write().unwrap().as_mut().unwrap().clear();
+                let (again, fresh) = root_signature(&device, &[], &[], D3D12_ROOT_SIGNATURE_FLAG_NONE).unwrap();
+                assert_eq!(root.as_raw(), again.as_raw());
+                assert!(Arc::ptr_eq(&bytes, &fresh));
+            },
+        );
+    }
+
+    #[test]
+    fn root_layout_index_is_bounded_without_replacing_existing_signatures() {
+        let key = |device| RootKey { device, flags: 0, params: Vec::new(), samplers: Vec::new() };
+        let mut index = HashMap::new();
+        let bytes: Arc<[u8]> = Arc::from([0u8; 256]);
+        for i in 0..MAX_ROOT_LAYOUTS {
+            remember_layout(&mut index, key(i), || bytes.clone());
+        }
+        remember_layout(&mut index, key(0), || panic!("must keep the original entry"));
+        remember_layout(&mut index, key(MAX_ROOT_LAYOUTS), || panic!("must stop retaining new layouts"));
+        assert_eq!(index.len(), MAX_ROOT_LAYOUTS);
+        assert!(index.values().all(|entry| Arc::ptr_eq(entry, &bytes)));
+    }
 
     #[test]
     fn a_16_bit_depth_bias_counts_24_bit_steps() {

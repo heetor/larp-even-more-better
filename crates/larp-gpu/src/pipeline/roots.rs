@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12RootSignature};
 
@@ -23,7 +23,7 @@ pub(super) const TAG: &[u8; 8] = b"VICROOT1";
 
 struct Roots {
     /// By serialized description.
-    made: HashMap<Vec<u8>, ID3D12RootSignature>,
+    made: HashMap<Arc<[u8]>, ID3D12RootSignature>,
     dir: Option<PathBuf>,
 }
 
@@ -32,15 +32,19 @@ static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
 /// The root signature of the serialized description `bytes`: the run's one
 /// object for it. The first call makes the listed ones, in their order;
 /// one not listed is made here and appended to the list.
-pub(crate) fn get(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+pub(super) fn get(
+    device: &ID3D12Device,
+    bytes: &[u8],
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
     let roots = roots.get_or_insert_with(|| listed(device));
-    if let Some(root) = roots.made.get(bytes) {
-        return Ok(root.clone());
+    if let Some((stored, root)) = roots.made.get_key_value(bytes) {
+        return Ok((root.clone(), stored.clone()));
     }
     // SAFETY: a serialized root signature, whole.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }?;
-    roots.made.insert(bytes.to_vec(), root.clone());
+    let stored = Arc::<[u8]>::from(bytes);
+    roots.made.insert(stored.clone(), root.clone());
     if let Some(dir) = roots.dir.as_deref()
         && let Err(e) = append(dir, bytes)
     {
@@ -50,7 +54,7 @@ pub(crate) fn get(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<
         );
         roots.dir = None;
     }
-    Ok(root)
+    Ok((root, stored))
 }
 
 pub(super) fn with_list_lock<T>(dir: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -129,7 +133,7 @@ fn listed(device: &ID3D12Device) -> Roots {
             let again: windows::core::Result<ID3D12RootSignature> = unsafe { device.CreateRootSignature(0, root) };
             match again {
                 Ok(again) => {
-                    made.insert(root.to_vec(), again);
+                    made.insert(Arc::<[u8]>::from(root), again);
                 }
                 Err(_) => refused += 1,
             }
