@@ -355,6 +355,22 @@ pub(crate) fn sweep() {
     REUSE_SLABS.sweep(|stamp| over || crate::host::long_ago(stamp, ms, frames));
 }
 
+/// Transfer a slot to an unpublished placed resource. On refusal no caller
+/// or command list has seen the buffer. Release it before retiring the slot
+/// so the range can never be reused while the placed resource is alive.
+fn tag_buffer<B, H: Send + Sync, E>(
+    buffer: B,
+    slot: Slot<H>,
+    attach: impl FnOnce(&B, &IUnknown) -> Result<(), E>,
+) -> Result<B, E> {
+    let tag = SlotTag::unknown(slot);
+    if let Err(error) = attach(&buffer, &tag) {
+        drop(buffer);
+        return Err(error);
+    }
+    Ok(buffer)
+}
+
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<ID3D12Resource> {
     if !crate::perf_flags::owned_slab() || size == 0 || size > LARGEST {
         return None;
@@ -376,13 +392,10 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<ID3D12Resource> {
         PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
         PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
     };
-    let unknown = SlotTag::unknown(slot);
-    // SAFETY: the resource retains the tag through its final COM release.
-    if let Err(error) = unsafe { buffer.SetPrivateDataInterface(&SLOT_TAG_GUID, &unknown) } {
-        std::mem::forget(unknown);
-        tracing::warn!(%error, "owned slab: tag refused, slot retired for good");
-        return None;
-    }
+    let buffer = tag_buffer(buffer, slot, |buffer, tag| {
+        // SAFETY: on success the resource retains the tag until its final COM release.
+        unsafe { buffer.SetPrivateDataInterface(&SLOT_TAG_GUID, tag) }
+    }).map_err(|error| tracing::warn!(%error, "owned slab: tag refused, returning unpublished slot")).ok()?;
     queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, needs_zero, &buffer, size);
     crate::host::note_buffer("unordered access", &buffer, size);
     Some(buffer)
@@ -468,6 +481,30 @@ mod tests {
         assert_eq!(*pending.lock().unwrap(), [(0, ALIGN)]);
         let split = slot(slabs, PoolKind::Owned, ALIGN);
         assert_eq!((split.heap_id, split.offset, split.needs_zero), (id, ALIGN, true));
+    }
+
+    #[test]
+    fn refused_tags_release_the_buffer_before_returning_its_slot() {
+        struct Unpublished(&'static Counts);
+        impl Drop for Unpublished {
+            fn drop(&mut self) {
+                assert_eq!(self.0.live.load(Relaxed), 4 * ALIGN);
+            }
+        }
+        let slabs = reusable(|| false);
+        for pool in [PoolKind::Owned, PoolKind::Uploaded] {
+            let mut id = None;
+            for _ in 0..32 {
+                let s = slot(slabs, pool, 4 * ALIGN);
+                assert_eq!(*id.get_or_insert(s.heap_id), s.heap_id);
+                let failed = tag_buffer(Unpublished(slabs.counts), s, |_, _| Err(()));
+                assert!(failed.is_err());
+                assert_eq!(slabs.counts.live.load(Relaxed), 0);
+                assert_eq!(slabs.counts.reserved.load(Relaxed), 4 * ALIGN);
+            }
+            slabs.sweep(|_| true);
+            assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
+        }
     }
 
     #[test]
