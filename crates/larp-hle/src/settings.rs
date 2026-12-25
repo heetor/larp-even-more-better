@@ -771,6 +771,9 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        Target::Field { .. } if s.key == "scaling_mode" => {
+            s.choices.iter().find(|c| c.text == text.trim()).map(|c| c.value)
+        }
         Target::Field { .. } => {
             let t = text.trim();
             if s.key == "frame_rate" && (t == "0" || t.eq_ignore_ascii_case("unlimited")) {
@@ -915,6 +918,7 @@ pub fn env_value(s: &Setting, text: &str) -> Option<f64> {
 
 pub fn env_numbers(s: &Setting) -> Option<std::ops::RangeInclusive<u32>> {
     match s.target {
+        Target::Field { .. } if s.key == "scaling_mode" => None,
         Target::Field { .. } if s.key == "frame_rate" => Some(0..=1000),
         Target::Field { .. } => Some(1..=1000),
         _ => None,
@@ -3059,6 +3063,18 @@ mod tests {
             assert_eq!(opt.when(true), super::When::Now, "{proxied} default");
         }
         super::STREAMLINE_ARMED.set(None);
+    }
+
+    #[test]
+    fn title_scale_uses_the_titles_defined_ratios_only() {
+        let scale = SETTINGS.iter().find(|s| s.key == "scaling_mode").unwrap();
+        assert_eq!(scale.env, Some("LARP_TITLE_SCALE"));
+        assert_eq!(super::env_value(scale, "1/1"), Some(0.0));
+        assert_eq!(super::env_value(scale, "2/3"), Some(2.0));
+        for bad in ["1", "0.5", "1/0", "2/1", "11", "999"] {
+            assert_eq!(super::env_value(scale, bad), None);
+        }
+        assert!(super::env_numbers(scale).is_none());
     }
 
     #[test]

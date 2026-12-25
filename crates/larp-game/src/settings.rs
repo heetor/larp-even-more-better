@@ -814,7 +814,7 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: None,
+        env: Some("LARP_TITLE_SCALE"),
     },
     Setting {
         key: "taa",
