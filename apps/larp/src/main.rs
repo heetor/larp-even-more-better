@@ -30,6 +30,7 @@ mod precompile;
 mod prompt_switch;
 mod rain;
 mod run;
+mod render_mode;
 mod settings_schema;
 mod shader;
 mod shader_cert;
@@ -395,6 +396,10 @@ enum Command {
         /// dedicated VRAM or Series X on larger or unknown adapters.
         #[arg(long, value_enum)]
         console: Option<Console>,
+        /// Compare native rendering with quality upscaling. Both presets
+        /// disable frame generation. Omit to keep normal graphics settings.
+        #[arg(long, value_enum, env = "LARP_RENDER_MODE")]
+        render_mode: Option<render_mode::RenderMode>,
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
@@ -635,6 +640,7 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            render_mode,
             stream_budget,
             card_budget,
             config,
@@ -659,7 +665,7 @@ fn main() -> Result<()> {
             // or the NVIDIA probe can observe them in its initialization routine.
             let host = execute.then(host_name::apply);
             let _settings_claim = larp_hle::settings::boot::ReleaseOnDrop;
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget, render_mode);
             if execute {
                 mods::load_xinput()?;
             }
@@ -705,6 +711,7 @@ fn main() -> Result<()> {
                 strict,
                 execute,
                 console,
+                render_mode,
                 stream_budget,
                 card_budget,
                 &title_args,

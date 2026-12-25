@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
+use crate::render_mode::RenderMode;
 
 mod tree_quality;
 
@@ -189,6 +190,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Option<Console>,
+    render_mode: Option<RenderMode>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
@@ -513,7 +515,7 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    dlss(&hash, &image, render_mode)?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
@@ -779,7 +781,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &larp_loader::LoadedImage, render_mode: Option<RenderMode>) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
@@ -813,17 +815,26 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
-    for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
-        (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
-        (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
-        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
-    ] {
+    let performance = render_mode == Some(RenderMode::Performance);
+    let requested = std::env::var("LARP_UPSCALER").unwrap_or_default();
+    for &upscaler in crate::render_mode::probe_order(performance, &requested) {
+        let (name, prepared) = match upscaler {
+            dlss::DLSS => ("DLSS", dlss::prepare()),
+            dlss::FSR => ("FSR", larp_hle::fsr::prepare(larp_hle::ffx::Library::Amd)),
+            dlss::DITTO => ("DittoSR", larp_hle::fsr::prepare(larp_hle::ffx::Library::Ditto)),
+            dlss::XESS => ("XeSS", larp_hle::xess::prepare()),
+            _ => unreachable!(),
+        };
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
                 ready = true;
+                // The comparison preset locks the choice for this session.
+                // Avoid loading the other SDKs just for live switching.
+                if performance {
+                    dlss::ask_upscaler(Some(upscaler));
+                    break;
+                }
             }
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
@@ -835,7 +846,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("no supported host upscaler is ready, keeping title rendering");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -845,7 +856,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    if crate::hooks::upscaler_mode(image.base(), &mode) && !performance {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -1291,16 +1302,20 @@ fn apply_pipeline(
     }
 }
 
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    menu_choices_with_probe(exe, stream, card, larp_hle::settings::boot::probe_caps)
+pub fn menu_choices(
+    exe: &Path, stream: Option<u64>, card: Option<u64>, mode: Option<RenderMode>,
+) -> (Option<u64>, Option<u64>) {
+    menu_choices_with_probe(exe, stream, card, mode, larp_hle::settings::boot::probe_caps)
 }
 
 fn menu_choices_with_probe(
     exe: &Path,
     stream: Option<u64>,
     card: Option<u64>,
+    mode: Option<RenderMode>,
     probe_caps: impl FnOnce(&Path) -> larp_hle::settings::boot::SystemCaps,
 ) -> (Option<u64>, Option<u64>) {
+    let pins = mode.map(RenderMode::install).unwrap_or_default();
     let bench = larp_gpu::overlay::ingame::bench_mode(std::env::vars());
     if let Some(lmb_path) = larp_hle::settings::lmb_config::active_path() {
         let inherited: std::collections::BTreeSet<String> = PIPELINE_VARS
@@ -1329,7 +1344,10 @@ fn menu_choices_with_probe(
         }
         larp_hle::achievements::set_config(ach_cfg);
         let enforce_pipeline = enforce_pipeline_flag(std::env::var("LARP_ENFORCE_PIPELINE").ok().as_deref());
-        let plan = larp_hle::settings::lmb_config::build_startup_plan(&doc, bench && !enforce_pipeline);
+        let mut plan = larp_hle::settings::lmb_config::build_startup_plan(&doc, bench && !enforce_pipeline);
+        // An empty raw override normally clears even inherited variables.
+        // The explicit comparison preset owns these for just this process.
+        plan.overrides.retain(|(key, _)| !pins.iter().any(|var| key.eq_ignore_ascii_case(var)));
         // The launcher can already have exported an explicit override. Preserve
         // its ownership when the environment resolver correctly skips a duplicate.
         for (key, value) in &plan.overrides {
@@ -1491,6 +1509,57 @@ mod menu_choice_tests {
     use super::menu_sets;
 
     #[test]
+    fn render_modes_override_saved_scaling_and_generated_frames_for_one_run() {
+        use super::RenderMode;
+        use larp_hle::settings::{self, boot, lmb_config};
+        const CHILD: &str = "LARP_TEST_RENDER_MODE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["accurate", "performance"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "run::menu_choice_tests::render_modes_override_saved_scaling_and_generated_frames_for_one_run"])
+                    .env(CHILD, case)
+                    .env("LARP_UPSCALER", "fsr")
+                    .env("LARP_FRAME_GENERATION", "4x")
+                    .env("LARP_XESS_FG", "3")
+                    .env("LARP_FRAME_WARP", "on")
+                    .env("LARP_DLSS_RR", "1")
+                    .env("LARP_UPSCALER_SCALE", "performance")
+                    .env_remove("LARP_TITLE_SCALE")
+                    .status().unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        };
+        let accurate = case == "accurate";
+        let mode = if accurate { RenderMode::Accurate } else { RenderMode::Performance };
+        let dir = std::env::temp_dir().join(format!("larp-render-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("lmb.toml");
+        std::fs::write(&config, "[graphics]\nupscaler = 'dlss'\nupscaler_mode = 'perf'\nscaling_mode = '2/3'\nframe_generation = '3x'\n[overrides]\nLARP_UPSCALER = ''\nLARP_TITLE_SCALE = '1/2'\nLARP_FRAME_GENERATION = '6x'\n").unwrap();
+        lmb_config::set_active_path(Some(config.clone()));
+        super::menu_choices_with_probe(&dir.join("title.exe"), None, None, Some(mode), |_| boot::SystemCaps::default());
+        let env = |key| std::env::var(key).unwrap();
+        assert_eq!(env("LARP_UPSCALER"), if accurate { "off" } else { "fsr" });
+        assert_eq!(env("LARP_UPSCALER_SCALE"), if accurate { "native" } else { "quality" });
+        assert_eq!(env("LARP_XESS_FG"), "0");
+        assert_eq!(env("LARP_FRAME_WARP"), "off");
+        assert_eq!(env("LARP_FRAME_GENERATION"), "off");
+        assert_eq!(larp_gpu::dlssfg::asked_count(), 0);
+        settings::load(dir.join("settings.ini"));
+        assert_eq!(larp_gpu::dlssfg::asked_count(), 0);
+        assert_eq!(larp_gpu::dlss::wanted(), !accurate);
+        let mut block = [0u8; larp_game::settings::BLOCK_SIZE];
+        block[0x594..0x598].copy_from_slice(&2i32.to_le_bytes());
+        // SAFETY: a private, writable block of exactly the size the manager uses.
+        unsafe { settings::applying(block.as_mut_ptr()) };
+        let scale = i32::from_le_bytes(block[0x594..0x598].try_into().unwrap());
+        assert_eq!(scale, if accurate { 0 } else { 1 });
+        assert_eq!(larp_gpu::dlss::current_render_scale(), if accurate { 1.0 } else { 2.0 / 3.0 });
+        boot::release_lock();
+        assert!(!std::fs::read_to_string(config).unwrap().contains("1/1"));
+    }
+
+    #[test]
     fn launcher_handoff_primes_fg_before_loading_title_settings() {
         use larp_hle::settings::{self, lmb_config};
         const CHILD: &str = "LARP_TEST_LMB_HANDOFF";
@@ -1508,7 +1577,7 @@ mod menu_choice_tests {
         let stale = dir.join("settings.ini");
         std::fs::write(&stale, "frame_generation = off\n").unwrap();
         lmb_config::set_active_path(lmb_config::resolve_active_path(Some(&config)));
-        super::menu_choices(&dir.join("title.exe"), None, None);
+        super::menu_choices(&dir.join("title.exe"), None, None, None);
         assert_eq!(larp_gpu::dlssfg::asked_count(), 1);
         assert!(
             std::env::var_os("LARP_FG_BACKEND").is_none(),
@@ -1566,7 +1635,7 @@ mod menu_choice_tests {
         std::fs::write(&stale, "frame_generation = off\nframe_generator = dlss\n").unwrap();
         lmb_config::set_active_path(lmb_config::resolve_active_path(Some(&config)));
 
-        super::menu_choices_with_probe(&dir.join("title.exe"), None, None, |_| SystemCaps {
+        super::menu_choices_with_probe(&dir.join("title.exe"), None, None, None, |_| SystemCaps {
             gpu_vendor: GpuVendor::Nvidia,
             nvidia_arch: NvidiaArch::Ada40,
             hags_enabled: true,
